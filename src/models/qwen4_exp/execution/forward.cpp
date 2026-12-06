@@ -327,7 +327,8 @@ void Forward::begin_call(const ForwardBatch& batch, const Tensor* logits) {
         throw std::invalid_argument("Qwen4Exp forward: RoPE positions must be [T, 3] and block starts [batch, 3]");
     }
     for (const auto& events : batch.layer_waits) {
-        if (!events.empty() && events.size() != config_.num_hidden_layers + 1U) {
+        // One event per state group (every layer, a looped model's virtual layers included) plus the drafter's.
+        if (!events.empty() && events.size() != config_.layer_types.size() + 1U) {
             throw std::invalid_argument("Qwen4Exp forward: layer waits do not match the layers");
         }
     }
@@ -520,7 +521,7 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
     const cudaStream_t s = device_.stream;
     const std::int32_t T = batch.ids.ne[0];
     const auto& block    = parameters_.layers[layer];
-    wait_layer(batch, layer);
+    wait_layer(batch, config_.loop.virtual_layer(layer, loop_pass_));
     if (config_.lossless) {
         if (tap != nullptr) { throw std::invalid_argument("Qwen4Exp forward: the lossless route takes no taps"); }
         check_lossless_call(batch);
@@ -742,7 +743,7 @@ void Forward::finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits
     if (batch.residual_out.data != nullptr) {
         CUDA_CHECK(cudaMemcpyAsync(batch.residual_out.data, residual.data, residual.bytes(), cudaMemcpyDeviceToDevice, s));
     }
-    wait_layer(batch, config_.num_hidden_layers);
+    wait_layer(batch, config_.layer_types.size());
     if (scan_ != nullptr && eager_chunk_) { scan_->write(s); }
     if (batch.mtp_chunk != nullptr) {
         // The chunk's MTP cells from its live residuals, then its last residual becomes pending.
