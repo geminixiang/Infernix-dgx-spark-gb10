@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
+#include <set>
 #include <string>
 
 namespace infernix::models::qwen4_exp::execution {
@@ -44,8 +45,11 @@ std::map<std::string, HostTensor> read_safetensors(const std::string& path) {
     return out;
 }
 
+std::set<std::string> g_consumed;
+
 const HostTensor& need(const std::map<std::string, HostTensor>& m, const std::string& name, const char* dtype,
                        std::vector<std::int64_t> shape) {
+    g_consumed.insert(name);
     const auto it = m.find(name);
     if (it == m.end()) { throw std::runtime_error("loop sidecar: missing " + name); }
     if (it->second.dtype != dtype || it->second.shape != shape) {
@@ -113,6 +117,12 @@ LoopRuntime::LoopRuntime(const TextConfig& c, std::int32_t columns) : max_column
         }
         mixers.emplace(l, std::move(w));
     }
+    // Every tensor in the file must be consumed: a non-zero LoRA or router delta the runtime does not implement must
+    // fail loudly instead of being silently ignored.
+    for (const auto& [name, t] : weights) {
+        if (!g_consumed.contains(name)) { throw std::runtime_error("loop sidecar: unsupported tensor " + name); }
+    }
+    g_consumed.clear();
     const std::size_t big = static_cast<std::size_t>(W) * static_cast<std::size_t>(max_columns) * 2;
     anchor = upload(nullptr, big);
     state  = upload(nullptr, big);

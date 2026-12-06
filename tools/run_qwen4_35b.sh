@@ -251,4 +251,5 @@ exec "${BINARY_PATH}" "${MODEL_PATH}" \
     --host "${HOST}" \
     --port "${PORT}" \
     --model-id "${MODEL_ID}" \
-    --request-log-jsonl requests.jsonl
+    --request-log-jsonl requests.jsonl \
+    ${EXTRA_ARGS:-}

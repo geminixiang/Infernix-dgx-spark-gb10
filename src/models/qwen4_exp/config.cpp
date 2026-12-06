@@ -291,10 +291,15 @@ void apply_loop(TextConfig& t) {
     if (const char* depth = std::getenv("INFERNIX_LOOP_DEPTH"); depth != nullptr && depth[0] != '\0') {
         loop.passes = static_cast<std::uint32_t>(std::strtoul(depth, nullptr, 10));
     }
-    const auto trained = meta.value("max_trained_passes", loop.passes);
-    if (loop.passes < 1 || loop.passes > trained) {
-        throw ArtifactError("INFERNIX_LOOP_DEPTH must be in [1, max_trained_passes]");
+    // A sushi-compat export folds the per-pass gates for exactly its num_passes: pass p of a T=3 file carries the
+    // (p_eff, r_eff) slots of a 3-pass schedule, which a T=2 run must not reuse. Only the bypass T=1 may differ.
+    const auto folded = meta.at("num_passes").get<std::uint32_t>();
+    if (loop.passes != 1 && loop.passes != folded) {
+        throw ArtifactError("INFERNIX_LOOP_DEPTH=" + std::to_string(loop.passes) + " but the sidecar is folded for " +
+                            std::to_string(folded) + " passes: use the matching default_t" +
+                            std::to_string(loop.passes) + " export (or depth 1 to bypass it)");
     }
+    if (loop.passes == 1) { return; } // bypass: the stock model
     for (const auto& l : meta.at("mixer_layers")) { loop.mixer_layers.push_back(l.get<std::uint32_t>()); }
     if (loop.core_start == 0 || loop.core_start >= loop.core_end || loop.core_end > t.num_hidden_layers ||
         meta.value("hidden_size", 0U) != t.hidden_size || meta.value("hc_count", 0U) != t.hc.streams ||

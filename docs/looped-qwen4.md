@@ -57,3 +57,26 @@ Same build, same artifact, `T = 1` (stock) vs `T = 3` (looped):
 AIME trends towards the looped model but is not significant at this size; LiveCodeBench shows no difference.
 The adapter author's own numbers (H100, vLLM, official FP8 weights) are larger; this artifact quantizes the DiT
 differently, which may matter for an adapter trained on FP8/BF16 hidden states.
+
+## Controlled replication (2026-12-06, follow-up)
+
+Author's exact suites (LCB v6 60 via Random(42), AIME 2024 + 2025), prompt builders and graders imported from
+jasontitus/loopedqwen, author sampler (temp 0.6, top_p .95, top_k 20, min_p 0, seed 42+i, xhigh, 28,672 cap,
+stop-only), and no engine interventions (`--reasoning-loop off --no-thinking-answer-room`, verify-time draft expert
+pruning 0). 2x2 over depth and routed-expert activation precision:
+
+| arm | LCB | AIME24 | AIME25 | total | length-capped |
+|---|---|---|---|---|---|
+| T1, A4 experts | 35/60 | 27/30 | 26/30 | 88/120 | 22 |
+| T3, A4 experts | 35/60 | 26/30 | 27/30 | 88/120 | 23 |
+| T1, A16 experts | 37/60 | 27/30 | 27/30 | 91/120 | 22 |
+| T3, A16 experts | 35/60 | 26/30 | 22/30 | 83/120 | 28 |
+| author T1 / T3 (H100 vLLM FP8) | 29 / 40 | 26 / 28 | 26 / 27 | 81 / 95 | |
+
+Paired T1 -> T3: A4 6 gains / 6 losses; A16 4 / 12 (sign p = 0.08). Teacher-forced NLL on 86K tokens of the stock
+model's own reasoning traces (held-out problems): T3 lowers NLL by 0.7 % (A4) and 0.3 % (A16), against 4.7 % on the
+author's validation set. The adapter acts in the trained direction but its effect is far too small here to move task
+scores; this engine's stock T1 already scores near the author's T3. Not a wiring problem (ops verified to the BF16
+floor, schedule audited against the scorecard backend); A16 experts do not rescue it, so W4A4 alone is not the cause.
+The loader now refuses a depth other than the sidecar's folded `num_passes` (except the T=1 bypass) and any tensor it
+does not consume. `tools/run_qwen4_35b.sh` appends `$EXTRA_ARGS`.
