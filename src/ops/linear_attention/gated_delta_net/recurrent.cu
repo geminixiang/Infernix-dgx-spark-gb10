@@ -390,6 +390,12 @@ void launch_replay_fold_any(const GdnReplayRecords& records, LinearAttentionStat
     if (matches_fold_geometry<FoldGeometry30x32>(records)) {
         return launch_replay_fold_geometry<FoldGeometry30x32>(records, states, rows, device_rows, active_rows, stream);
     }
+    if (matches_fold_geometry<FoldGeometry42x32>(records)) {
+        return launch_replay_fold_geometry<FoldGeometry42x32>(records, states, rows, device_rows, active_rows, stream);
+    }
+    if (matches_fold_geometry<FoldGeometry54x32>(records)) {
+        return launch_replay_fold_geometry<FoldGeometry54x32>(records, states, rows, device_rows, active_rows, stream);
+    }
     if (matches_fold_geometry<FoldGeometry36x48>(records)) {
         return launch_replay_fold_geometry<FoldGeometry36x48>(records, states, rows, device_rows, active_rows, stream);
     }

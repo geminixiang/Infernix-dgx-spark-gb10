@@ -1,4 +1,7 @@
 #include "models/qwen4_exp/execution/forward.h"
+#include "models/qwen4_exp/execution/loop_runtime.h"
+#include "infernix/ops/loop_adapter.h"
+#include "infernix/ops/lora.h"
 
 #include "core/temporary_switches.h"
 
@@ -33,6 +36,8 @@
 #include "infernix/ops/speculative_round.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <memory>
 #include <array>
 #include <vector>
 #include <cmath>
@@ -226,6 +231,11 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
         experts_.frames.size() != config_.num_hidden_layers) {
         throw std::invalid_argument("Qwen4Exp forward: state, KV or expert residency is incomplete");
     }
+    if (config_.loop.enabled()) {
+        const char* env = std::getenv("INFERNIX_LOOP_MAX_COLUMNS");
+        const auto cols = env != nullptr && env[0] != '\0' ? std::atoi(env) : 32768;
+        loop_           = std::make_unique<LoopRuntime>(config_, cols);
+    }
     if (experts_.split != nullptr) {
         const auto E   = static_cast<std::size_t>(config_.moe.experts);
         split_offsets_ = PinnedHostBuffer(2 * (E + 1) * sizeof(std::int32_t));
@@ -351,6 +361,14 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
                !ops::hyper_connection_mix_is_fused(next_block.attn_hc.down.weight, next_block.attn_hc.up.weight, H,
                                                    S, rank, T);
     };
+    if (loop_ != nullptr) {
+        if (first_layer != 0 || end_layer != config_.num_hidden_layers) {
+            throw std::logic_error("Qwen4Exp forward: a looped model runs whole layer walks");
+        }
+        run_looped(batch, residual, tap);
+        if (do_finish) { finish(batch, residual, &logits); }
+        return;
+    }
     if (!config_.lossless && config_.num_hidden_layers > 1 && tap == nullptr &&
         (batch.draft_features.data == nullptr || draft_taps_from_attn_mix_)) {
         for (std::uint32_t l = 1; l < config_.num_hidden_layers; ++l) {
@@ -374,6 +392,115 @@ void Forward::run_range(const ForwardBatch& batch, Tensor& logits, std::uint32_t
         pre_norm = next_norm_out;
     }
     if (do_finish) { finish(batch, residual, &logits); }
+}
+
+namespace {
+void loop_dump(const char* tag, const void* device, std::size_t bytes, cudaStream_t s, std::int32_t T);
+} // namespace
+
+void Forward::run_looped(const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap) {
+    const auto& L        = config_.loop;
+    const cudaStream_t s = device_.stream;
+    const std::int32_t T = residual.ne[1];
+    if (T > loop_->max_columns) {
+        throw std::runtime_error("Qwen4Exp forward: a looped call has more columns than INFERNIX_LOOP_MAX_COLUMNS");
+    }
+    const std::size_t bytes = residual.bytes();
+    loop_pass_              = 0;
+    for (std::uint32_t l = 0; l < L.core_start; ++l) { layer(l, batch, residual, tap); }
+    CUDA_CHECK(cudaMemcpyAsync(loop_->anchor, residual.data, bytes, cudaMemcpyDeviceToDevice, s));
+    try {
+        for (std::uint32_t p = 0; p < L.passes; ++p) {
+            loop_pass_ = p;
+            if (p > 0) {
+                // s_{p-1}: the previous pass's core exit, read by the entry and every mixer of this pass.
+                CUDA_CHECK(cudaMemcpyAsync(loop_->state, residual.data, bytes, cudaMemcpyDeviceToDevice, s));
+                loop_entry(p, residual);
+            }
+            for (std::uint32_t l = L.core_start; l < L.core_end; ++l) {
+                if (p > 0 && loop_->mixers.contains(l)) { loop_mixer(p, l, residual); }
+                layer(l, batch, residual, tap);
+            }
+        }
+    } catch (...) {
+        loop_pass_ = 0;
+        throw;
+    }
+    loop_pass_ = 0;
+    loop_dump("final_exit", residual.data, residual.bytes(), s, T);
+    for (std::uint32_t l = L.core_end; l < config_.num_hidden_layers; ++l) { layer(l, batch, residual, tap); }
+}
+
+namespace {
+// INFERNIX_LOOP_DUMP=DIR: the first eager (non-captured) call with at least 8 columns writes the entry and mixer
+// operands of every extra pass as raw BF16 files (tools/loop_check.py compares them with the reference sidecar).
+void loop_dump(const char* tag, const void* device, std::size_t bytes, cudaStream_t s, std::int32_t T) {
+    static bool done = false;
+    static std::int32_t call_T = -1;
+    const char* dir = std::getenv("INFERNIX_LOOP_DUMP");
+    if (dir == nullptr || dir[0] == '\0' || T < 8) { return; }
+    cudaStreamCaptureStatus status{};
+    if (cudaStreamIsCapturing(s, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone) { return; }
+    if (done && call_T != T) { return; }
+    if (call_T < 0) { call_T = T; }
+    if (call_T != T) { return; }
+    std::vector<std::uint8_t> host(bytes);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    CUDA_CHECK(cudaMemcpy(host.data(), device, bytes, cudaMemcpyDeviceToHost));
+    const std::string path = std::string(dir) + "/" + tag + ".bin";
+    if (FILE* f = std::fopen(path.c_str(), "wb")) {
+        std::fwrite(host.data(), 1, bytes, f);
+        std::fclose(f);
+    }
+    if (std::string(tag) == "final_exit") { done = true; }
+}
+} // namespace
+
+void Forward::loop_entry(std::uint32_t pass, Tensor& residual) {
+    const cudaStream_t s = device_.stream;
+    {
+        const std::string p = "p" + std::to_string(pass) + "_";
+        loop_dump((p + "anchor").c_str(), loop_->anchor, residual.bytes(), s, residual.ne[1]);
+        loop_dump((p + "state").c_str(), loop_->state, residual.bytes(), s, residual.ne[1]);
+    }
+    const std::int32_t T = residual.ne[1], W = loop_->width, S = dim(config_.hc.streams), R = loop_->rank;
+    for (std::int32_t c0 = 0; c0 < T; c0 += LoopRuntime::kChunk) {
+        const std::int32_t n = std::min(LoopRuntime::kChunk, T - c0);
+        const Tensor anchor(static_cast<std::byte*>(loop_->anchor) + static_cast<std::size_t>(c0) * W * 2, DType::BF16,
+                            {W, n});
+        const Tensor state(static_cast<std::byte*>(loop_->state) + static_cast<std::size_t>(c0) * W * 2, DType::BF16,
+                           {W, n});
+        Tensor cat(loop_->cat, DType::BF16, {2 * W, n});
+        Tensor u(loop_->u, DType::BF16, {R, n});
+        Tensor out = residual.slice(1, c0, n);
+        ops::loop_entry_prep(anchor, state, loop_->norm_s, loop_->norm_a, S, cat, loop_->stats, s);
+        ops::lowrank_shrink(loop_->entry_a, R, 2 * W, cat, u, s);
+        ops::lowrank_expand(loop_->entry_bt, W, R, u, loop_->delta, s);
+        ops::loop_entry_finish(anchor, state, loop_->norm_s, loop_->stats, loop_->delta, loop_->gs.at(pass - 1),
+                               loop_->gm.at(pass - 1), S, out, s);
+    }
+    loop_dump(("p" + std::to_string(pass) + "_entry_out").c_str(), residual.data, residual.bytes(), s, T);
+}
+
+void Forward::loop_mixer(std::uint32_t pass, std::uint32_t layer, Tensor& residual) {
+    const cudaStream_t s = device_.stream;
+    const std::int32_t T = residual.ne[1], W = loop_->width, S = dim(config_.hc.streams), R = loop_->rank;
+    const auto& m        = loop_->mixers.at(layer);
+    const std::string tag = "p" + std::to_string(pass) + "_mixer" + std::to_string(layer) + "_";
+    loop_dump((tag + "in").c_str(), residual.data, residual.bytes(), s, T);
+    for (std::int32_t c0 = 0; c0 < T; c0 += LoopRuntime::kChunk) {
+        const std::int32_t n = std::min(LoopRuntime::kChunk, T - c0);
+        const Tensor state(static_cast<std::byte*>(loop_->state) + static_cast<std::size_t>(c0) * W * 2, DType::BF16,
+                           {W, n});
+        Tensor u_in(loop_->cat, DType::BF16, {W, n}); // the entry's concat buffer, free during the core
+        Tensor u(loop_->u, DType::BF16, {R, n});
+        Tensor x = residual.slice(1, c0, n);
+        ops::loop_mixer_prep(state, m.norm, S, u_in, s);
+        ops::lowrank_shrink(m.a, R, W, u_in, u, s);
+        ops::lowrank_expand(m.bt, W, R, u, loop_->delta, s);
+        ops::loop_mixer_finish(x, loop_->delta, m.one_plus_dkappa.at(pass - 1), m.gamma.at(pass - 1), S, s);
+    }
+    loop_dump((tag + "out").c_str(), residual.data, residual.bytes(), s, T);
 }
 
 void Forward::embed(const ForwardBatch& batch, Tensor& residual) {
@@ -520,9 +647,11 @@ void Forward::capture_draft_features(std::uint32_t layer, const Tensor& residual
 Tensor Forward::mixer(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xa) {
     const auto& block           = parameters_.layers[layer];
     const std::int32_t T        = batch.ids.ne[0];
-    const std::uint32_t compact = config_.compact_layer_indices[layer];
-    scan_layer_                 = layer;
-    if (config_.layer_types[layer] == MixerKind::Gdn) {
+    // Pass p >= 1 of a looped core layer keeps its state and KV under its virtual layer.
+    const std::uint32_t state_layer = config_.loop.virtual_layer(layer, loop_pass_);
+    const std::uint32_t compact     = config_.compact_layer_indices[state_layer];
+    scan_layer_                     = layer;
+    if (config_.layer_types[state_layer] == MixerKind::Gdn) {
         return gdn(std::get<GdnParameters>(block.mixer), xa, compact, batch);
     }
     // A verification call records the raw index keys for the tail commit.

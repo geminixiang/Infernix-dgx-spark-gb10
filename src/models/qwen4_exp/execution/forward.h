@@ -294,6 +294,9 @@ struct ForwardTap {
 // The QSA geometry of the configuration.
 [[nodiscard]] ops::QsaGeometry qsa_geometry(const TextConfig& config);
 
+// The looped sidecar's device weights and the recurrent passes' buffers (loop_runtime.cpp; TextConfig::loop).
+struct LoopRuntime;
+
 class Forward {
 public:
     Forward(const Parameters& parameters, DeviceContext& device, WorkspaceArena& work,
@@ -414,6 +417,14 @@ private:
                       Tensor* inject, Tensor* into = nullptr);
     // The layer's token mixer (GDN or QSA attention) over its mixed input.
     Tensor mixer(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xa);
+    // Recurrent depth (TextConfig::loop): the layer walk of run_range with the core run loop.passes times; pass
+    // p >= 1 enters through the workspace entry and mixes before the mixer layers, its mixers' state living under
+    // the virtual layers (loop_pass_ selects them in mixer()).
+    void run_looped(const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap);
+    void loop_entry(std::uint32_t pass, Tensor& residual);
+    void loop_mixer(std::uint32_t pass, std::uint32_t layer, Tensor& residual);
+    std::unique_ptr<LoopRuntime> loop_;
+    std::uint32_t loop_pass_ = 0;
     Tensor gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index, const ForwardBatch& batch);
     // INFERNIX_TMP_ACTIVATION_SCAN: scans a prefill call's projection input (no-op when off).
     void scan_input(const Tensor& x, std::uint32_t layer, ActivationScan::Site site);

@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace infernix::artifact {
@@ -139,6 +140,24 @@ struct PleConfig {
     }
 };
 
+// Recurrent depth from a looped-transformer sidecar (INFERNIX_LOOP_DIR; loop_adapter_mlx.json of a
+// "looped_qwen4_exp_v1" export): the core layers [core_start, core_end) run `passes` times. Pass p >= 1 of core layer
+// l keeps its own recurrent state and KV under the virtual layer virtual_layer(l, p) >= base_layers, appended to
+// layer_types and compact_layer_indices (weights stay those of layer l).
+struct LoopConfig {
+    std::uint32_t passes      = 1; // 1: off
+    std::uint32_t base_layers = 0; // num_hidden_layers
+    std::uint32_t core_start  = 0;
+    std::uint32_t core_end    = 0;
+    std::vector<std::uint32_t> mixer_layers;
+    std::string dir;
+    [[nodiscard]] bool enabled() const noexcept { return passes > 1; }
+    [[nodiscard]] bool in_core(std::uint32_t layer) const noexcept { return layer >= core_start && layer < core_end; }
+    [[nodiscard]] std::uint32_t virtual_layer(std::uint32_t layer, std::uint32_t pass) const noexcept {
+        return pass == 0 || !in_core(layer) ? layer : base_layers + (pass - 1) * (core_end - core_start) + (layer - core_start);
+    }
+};
+
 struct TextConfig {
     std::uint32_t hidden_size             = 0;
     std::uint32_t vocab_size              = 0;
@@ -164,6 +183,7 @@ struct TextConfig {
     // The lossless route (LoadOptions::lossless; docs/maintainer/lossless-route.md §2a): one scored window
     // per call, every operation correctly rounded (Forward's lossless_* steps).
     bool lossless = false;
+    LoopConfig loop;
     // The design reference (LoadOptions::reference, with lossless; lossless-route.md §3b): the lossless window
     // with a W4A4 bank's declared expert activations and the KV format's codec (design_kv).
     bool design_reference   = false;

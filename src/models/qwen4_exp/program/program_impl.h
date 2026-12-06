@@ -5623,6 +5623,7 @@ private:
     }
     enum class ForwardPart { Full, Head, Tail };
     [[nodiscard]] std::uint32_t verify_split_layer() const noexcept {
+        if (c_.loop.enabled()) { return 0U; } // a looped walk revisits the core: no head/tail split
         return c_.num_hidden_layers > 3 ? 3U : 0U;
     }
     DecodeGraph& verify_graph(std::int32_t batch, std::int32_t W, bool screened, bool tree = false) {

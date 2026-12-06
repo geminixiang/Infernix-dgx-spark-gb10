@@ -12,6 +12,7 @@ target_sources(infernix_model_runtime PRIVATE
   # The prefill-cost applicability key needs the shared frontend's digest (in this library).
   "${CMAKE_CURRENT_LIST_DIR}/measurement.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/forward.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/execution/loop_runtime.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/activation_scan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/forward_lossless.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/dflash2.cpp"

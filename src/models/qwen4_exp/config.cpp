@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <limits>
 #include <string>
 
@@ -263,6 +265,56 @@ TextConfig text(const Json& value) {
 
 } // namespace
 
+namespace {
+// INFERNIX_LOOP_DIR names a looped sidecar directory (loop_adapter_mlx.json + loop_adapter_mlx.safetensors);
+// INFERNIX_LOOP_DEPTH overrides its num_passes. Appends the extra passes' core layers as virtual layers.
+void apply_loop(TextConfig& t) {
+    const char* dir = std::getenv("INFERNIX_LOOP_DIR");
+    if (dir == nullptr || dir[0] == '\0') { return; }
+    const std::string path = std::string(dir) + "/loop_adapter_mlx.json";
+    std::ifstream in(path);
+    if (!in) { throw ArtifactError("INFERNIX_LOOP_DIR: cannot read " + path); }
+    const nlohmann::json meta = nlohmann::json::parse(in);
+    if (meta.value("format", std::string{}) != "mlx_serve_looped_qwen4_exp_v1" || !meta.value("sushi_compat", false) ||
+        !meta.value("delta_rms_match", false) || meta.value("s_hat_mode", std::string{}) != "rms_match" ||
+        meta.value("mixer_source", std::string{}) != "core_exit" || meta.value("coda_lora_layers", 1) != 0 ||
+        meta.value("loop_cd_omega", 1.0) != 0.0) {
+        throw ArtifactError("INFERNIX_LOOP_DIR: only sushi-compat looped_qwen4_exp_v1 sidecars (delta_rms_match, "
+                            "rms_match, core_exit mixers, no LoRA, no LoopCD) are supported");
+    }
+    LoopConfig loop;
+    loop.dir         = dir;
+    loop.base_layers = t.num_hidden_layers;
+    loop.core_start  = meta.at("core_start").get<std::uint32_t>();
+    loop.core_end    = meta.at("core_end").get<std::uint32_t>();
+    loop.passes      = meta.at("num_passes").get<std::uint32_t>();
+    if (const char* depth = std::getenv("INFERNIX_LOOP_DEPTH"); depth != nullptr && depth[0] != '\0') {
+        loop.passes = static_cast<std::uint32_t>(std::strtoul(depth, nullptr, 10));
+    }
+    const auto trained = meta.value("max_trained_passes", loop.passes);
+    if (loop.passes < 1 || loop.passes > trained) {
+        throw ArtifactError("INFERNIX_LOOP_DEPTH must be in [1, max_trained_passes]");
+    }
+    for (const auto& l : meta.at("mixer_layers")) { loop.mixer_layers.push_back(l.get<std::uint32_t>()); }
+    if (loop.core_start == 0 || loop.core_start >= loop.core_end || loop.core_end > t.num_hidden_layers ||
+        meta.value("hidden_size", 0U) != t.hidden_size || meta.value("hc_count", 0U) != t.hc.streams ||
+        (t.ple.layer >= loop.core_start && t.ple.layer < loop.core_end)) {
+        throw ArtifactError("INFERNIX_LOOP_DIR: sidecar geometry does not match the model");
+    }
+    for (const auto l : loop.mixer_layers) {
+        if (!loop.in_core(l)) { throw ArtifactError("INFERNIX_LOOP_DIR: mixer layer outside the core"); }
+    }
+    for (std::uint32_t p = 1; p < loop.passes; ++p) {
+        for (std::uint32_t l = loop.core_start; l < loop.core_end; ++l) {
+            const MixerKind kind = t.layer_types[l];
+            t.layer_types.push_back(kind);
+            t.compact_layer_indices.push_back(kind == MixerKind::Attention ? t.attention_layers++ : t.gdn_layers++);
+        }
+    }
+    t.loop = std::move(loop);
+}
+} // namespace
+
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
     try {
         if (options.purpose != EnginePurpose::Generation &&
@@ -296,6 +348,8 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             throw ArtifactError("--expert-a4-activations needs an artifact whose routed experts offer 4-bit "
                                 "activations as an option (nvidia/Qwen3.8-Flash-Next-FP4-Local)");
         }
+        apply_loop(out.text);
+        if (out.text.loop.enabled() && options.lossless) { throw ArtifactError("INFERNIX_LOOP_DIR: not with --lossless"); }
         out.text.lossless         = options.lossless;
         out.text.design_reference = options.lossless && options.reference;
         out.text.design_kv        = out.text.design_reference ? options.reference_kv : KvCacheStorage::BFloat16;
