@@ -1514,6 +1514,38 @@ private:
     ToolCallParseDiagnostics diagnostics_;
 };
 
+namespace {
+
+std::string_view strip_leading_space(std::string_view raw) noexcept {
+    const std::size_t first = raw.find_first_not_of(" \t\r\f\v");
+    return first == std::string_view::npos ? std::string_view{} : raw.substr(first);
+}
+
+// A CommonMark fence opener run (` or ~ of length >= 3 not closed by a matching run on the same
+// line, which would instead be inline code).
+std::pair<char, std::uint32_t> fence_opener_run(std::string_view raw) {
+    const std::string_view line = strip_leading_space(raw);
+    if (line.empty() || (line[0] != '`' && line[0] != '~')) { return {'\0', 0}; }
+    const char lead = line[0];
+    std::size_t run = 0;
+    while (run < line.size() && line[run] == lead) { ++run; }
+    if (run < 3 || line.substr(run).find(std::string(run, lead)) != std::string_view::npos) {
+        return {'\0', 0};
+    }
+    return {lead, static_cast<std::uint32_t>(run)};
+}
+
+// A CommonMark fence closer: at least max(3, min_run) of `fence` followed only by whitespace.
+bool closes_fence(std::string_view raw, char fence, std::uint32_t min_run) noexcept {
+    const std::string_view line = strip_leading_space(raw);
+    std::size_t run             = 0;
+    while (run < line.size() && line[run] == fence) { ++run; }
+    if (run < std::max<std::uint32_t>(3, min_run)) { return false; }
+    return line.substr(run).find_first_not_of(" \t\r\f\v") == std::string_view::npos;
+}
+
+} // namespace
+
 void MarkdownCodeTracker::feed(std::string_view text) {
     for (const char byte : text) {
         if (byte == '\n') {
@@ -1525,18 +1557,15 @@ void MarkdownCodeTracker::feed(std::string_view text) {
 }
 
 void MarkdownCodeTracker::end_line() {
-    std::string_view line(line_);
-    const std::size_t first = line.find_first_not_of(" \t\r\f\v");
-    line = first == std::string_view::npos ? std::string_view{} : line.substr(first);
-    const auto run_of_three = [](std::string_view text, char fence) {
-        return text.size() >= 3 && text[0] == fence && text[1] == fence && text[2] == fence;
-    };
+    const std::string_view line = strip_leading_space(line_);
     if (fence_ != '\0') {
-        if (run_of_three(line, fence_)) { fence_ = '\0'; }
-    } else if (!line.empty() && (line[0] == '`' || line[0] == '~') && run_of_three(line, line[0]) &&
-               line.substr(3).find(std::string(3, line[0])) == std::string_view::npos) {
-        // A ``` or ~~~ opener whose run is not closed on the same line (that is inline code).
-        fence_ = line[0];
+        if (closes_fence(line_, fence_, fence_run_)) {
+            fence_     = '\0';
+            fence_run_ = 0;
+        }
+    } else if (const auto [lead, run] = fence_opener_run(line_); lead != '\0') {
+        fence_     = lead;
+        fence_run_ = run;
     } else if (line.empty()) {
         ticks_ = 0; // a blank line ends the paragraph and any inline code left open in it
     } else {
@@ -1546,8 +1575,23 @@ void MarkdownCodeTracker::end_line() {
 }
 
 bool MarkdownCodeTracker::in_code() const noexcept {
-    return fence_ != '\0' ||
+    return fence_ != '\0' || fence_opener_run(line_).first != '\0' ||
            (ticks_ + static_cast<std::uint32_t>(std::count(line_.begin(), line_.end(), '`'))) % 2 == 1;
+}
+
+bool MarkdownCodeTracker::after_fence_run() const noexcept {
+    if (line_.empty()) { return false; }
+    const char lead = line_[0];
+    if (lead != '`' && lead != '~') { return false; } // an indented run stays code
+    std::size_t run = 0;
+    while (run < line_.size() && line_[run] == lead) { ++run; }
+    if (run < 3 || run != line_.size()) { return false; } // nothing may follow the run
+    if (fence_ == '\0') { return true; }                  // the run would open a fence
+    return lead == fence_ && run >= fence_run_;           // or it closes the open fence
+}
+
+bool MarkdownCodeTracker::quotes_token() const noexcept {
+    return !after_fence_run() && in_code();
 }
 
 ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
@@ -1562,7 +1606,9 @@ ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
         if (contract.constrained) { return false; }
         code.feed(source.substr(tracked, at - tracked));
         tracked = at;
-        return code.in_code();
+        const bool token = std::binary_search(output.tool_call_tokens.begin(),
+                                              output.tool_call_tokens.end(), at);
+        return token ? code.quotes_token() : code.in_code();
     };
     const bool spelled = tolerant && !contract.constrained;
     std::size_t candidate = next_call_marker(output, contract, 0, spelled);
@@ -1704,10 +1750,11 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
         pending_tag_.clear();
     };
     // A quoted marker inside Markdown code of free output is text.
-    const auto quoted = [&] {
+    const auto quoted = [&](bool token) {
+        if (!bare_markers) { return false; }
         MarkdownCodeTracker before_marker = code_;
         before_marker.feed(trailing_whitespace_);
-        return bare_markers && before_marker.in_code();
+        return token ? before_marker.quotes_token() : before_marker.in_code();
     };
     const auto open_region = [&] {
         region_code_ = code_;
@@ -1723,7 +1770,7 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
         if (token != content.tool_call_tokens.end() && *token == index) {
             // The model's `<tool_call>` token: a bare-marker prefix held before it was text.
             if (!pending_tag_.empty()) { publish_held(); }
-            if (!quoted()) {
+            if (!quoted(true)) {
                 open_region();
                 append_region(content, index);
                 // A constrained region opens only at the token its grammar emits.
@@ -1750,7 +1797,7 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
                     publish_held();
                     continue;
                 }
-                if (quoted() || published_tail_ == kToolCallOpen) {
+                if (quoted(false) || published_tail_ == kToolCallOpen) {
                     publish_held();
                     continue;
                 }

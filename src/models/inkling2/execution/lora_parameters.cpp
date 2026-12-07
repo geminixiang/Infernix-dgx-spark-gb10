@@ -68,7 +68,7 @@ LoraTerm upload_fast(const LoraBinding& binding, std::size_t index, const LoraFa
     term.a     = reinterpret_cast<const std::uint16_t*>(base + regions.a);
     term.b     = reinterpret_cast<const std::uint16_t*>(base + regions.b);
     term.rows  = static_cast<std::int32_t>(m.out);
-    term.scale = m.scale;
+    term.scale = m.scale * binding.scale_multiplier;
     term.rank  = static_cast<std::int32_t>(r);
     return term;
 }
@@ -105,7 +105,7 @@ LosslessLoraTerm upload_lossless(const LoraBinding& binding, std::size_t index, 
     term.a3    = base + regions.a;
     term.b     = reinterpret_cast<const float*>(base + regions.b);
     term.rows  = static_cast<std::int32_t>(m.out);
-    term.scale = m.scale;
+    term.scale = m.scale * binding.scale_multiplier;
     return term;
 }
 

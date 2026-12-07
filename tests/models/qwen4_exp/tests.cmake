@@ -18,6 +18,11 @@ infernix_add_test(infernix_qwen4_exp_ngram_hash_test
   LIBRARIES infernix_model_loading
   NEEDS_SOURCE_DIR)
 
+# --lora: a PEFT adapter targeting lm_head bound to the text configuration, and every refusal (host only).
+infernix_add_test(infernix_qwen4_exp_lora_binding_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_binding.cpp"
+  LIBRARIES infernix_model_loading infernix::json)
+
 # The routed experts' activation precision as the config resolves it, with --expert-a4-activations
 # (host only, a synthetic directory).
 infernix_add_test(infernix_qwen4_exp_expert_activations_test

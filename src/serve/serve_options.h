@@ -36,6 +36,7 @@ struct ServeOptions {
     bool plan_only      = false;
     std::string artifact_path;
     std::filesystem::path lora_path;
+    float lora_scale = 1.0F;
     std::filesystem::path ablate_sidecar_path;
     std::filesystem::path chat_template_path;
     std::filesystem::path ngram_volume_path;

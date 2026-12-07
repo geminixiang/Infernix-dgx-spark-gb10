@@ -16,6 +16,8 @@
 #include "runtime/expert_offload/vram_monitor.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstring>
 #include <system_error>
 #include <string>
 #include <filesystem>
@@ -169,6 +171,13 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
                                                   : options.lora_path;
         const std::filesystem::path config = weights.parent_path() / "adapter_config.json";
         out += ";lora=" + stamp(weights) + "|" + stamp(config);
+        if (options.lora_scale != 1.0F) {
+            std::uint32_t scale_bits = 0;
+            std::memcpy(&scale_bits, &options.lora_scale, sizeof(scale_bits));
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), ";lora_scale=%08x", scale_bits);
+            out += buf;
+        }
     }
     if (!options.ablate_sidecar_path.empty()) {
         out += ";ablate=" + stamp(options.ablate_sidecar_path) + "|" +

@@ -149,6 +149,19 @@ public:
     std::optional<LinearParameters> output_head_q8;
     // output_head's 2-bit screen (q2_g64_fp16 [V, H]) when bound (the screened-lm-head fast path).
     std::optional<Weight> output_head_screen;
+    struct OutputHeadLoraParameters {
+        DeviceBuffer factors;
+        const std::uint16_t* a = nullptr; // fast route: BF16 [rank, k]
+        const std::uint16_t* b = nullptr; // fast route: BF16 [padded_rows, rank]
+        const void* a3         = nullptr; // lossless route: BF16 [rank, 3 * k]
+        const float* b_f32     = nullptr; // lossless route: FP32 [rows, rank]
+        std::int32_t rank      = 0;       // padded to multiple of 16
+        std::int32_t rows      = 0;
+        std::int32_t k         = 0;
+        float scale            = 0.0F;
+        bool lossless          = false;
+    };
+    std::optional<OutputHeadLoraParameters> output_head_lora;
     HyperConnectionParameters final_mixer;
     std::vector<BlockParameters> layers;
     std::optional<MtpParameters> mtp;

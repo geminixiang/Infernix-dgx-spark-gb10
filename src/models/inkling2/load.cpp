@@ -513,7 +513,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
-    if (!options.lora.empty()) { out->lora = bind_lora(options.lora, out->config.text); }
+    if (!options.lora.empty()) { out->lora = bind_lora(options.lora, out->config.text, options.lora_scale); }
     if (!options.ablate.empty()) {
         out->ablate = bind_ablate(options.ablate, out->config.text.num_hidden_layers, out->config.text.hidden_size);
     }

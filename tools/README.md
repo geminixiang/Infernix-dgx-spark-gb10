@@ -22,6 +22,7 @@ Python tools are independent of CMake; there is no `INFERNIX_BUILD_TOOLS` option
 | Measure external Serve TTFT | [`bench/ttft/`](bench/ttft/README.md) |
 | Exercise a resident HTTP server | [`smoke/serve_contract.py`](smoke/serve_contract.py) |
 | Exercise thinking preservation through a managed server | [`smoke/serve_thinking_preservation.py`](smoke/serve_thinking_preservation.py) |
+| Run the multilingual (DE/RU/ES) Han-contamination and positive CJK preservation quality gate against a running server | `python3 tools/quality/han_contamination_gate.py [--base-url URL] [--out FILE]`; [`han_contamination_gate.py`](quality/han_contamination_gate.py) |
 | Check that no CUDA kernel's per-thread stack or local memory (register spills, local arrays) grew past the recorded allow-list; record a reviewed change | `python tools/cuda_stack/check_cuda_stack.py check\|update BINARY`; [`cuda_stack/`](cuda_stack/check_cuda_stack.py); CTest `infernix_cuda_stack_check` |
 | Prove a pure refactor changed no GPU instruction: every kernel's SASS of two builds compared, addresses and encodings removed | `python tools/cuda_stack/sass_identity.py BEFORE AFTER`; [`sass_identity.py`](cuda_stack/sass_identity.py) |
 | Measure the physical HBM read/copy ceiling | [`hbm_bandwidth_probe.cu`](hbm_bandwidth_probe.cu); [build command](#standalone-hbm-probe) |

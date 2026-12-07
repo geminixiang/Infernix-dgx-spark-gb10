@@ -6,6 +6,7 @@
 #include "models/qwen3_5/load/vision_overlay.h"
 #include "models/qwen4_exp/config.h"
 #include "models/qwen4_exp/expert_offload.h"
+#include "models/qwen4_exp/lora.h"
 #include "models/qwen4_exp/weights.h"
 #include "ops/offloaded_sparse_moe/cpu/ggml_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a4_expert.h"
@@ -60,6 +61,7 @@ public:
     [[nodiscard]] const std::optional<qwen3_5::VisionOverlayAssets>& overlay_vision() const noexcept {
         return overlay_vision_;
     }
+    [[nodiscard]] const LoraBinding* lora() const noexcept { return lora_ ? &*lora_ : nullptr; }
 
 private:
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,
@@ -67,7 +69,8 @@ private:
     Model(Config config, LoadOptions options, TextWeights weights, std::vector<BoundWeight> bound,
           std::vector<ExpertBank> banks, FrontendResources resources, InstanceInfo info,
           std::optional<qwen3_5::VisionOverlayAssets> overlay_vision, artifact::MaterializedArtifact backing,
-          std::optional<ExpertStore> expert_store, std::optional<artifact::MaterializedArtifact> draft_backing);
+          std::optional<ExpertStore> expert_store, std::optional<artifact::MaterializedArtifact> draft_backing,
+          std::optional<LoraBinding> lora);
 
     // Borrowers are declared after the backing they view, so they are destroyed first.
     artifact::MaterializedArtifact backing_;
@@ -81,6 +84,7 @@ private:
     FrontendResources resources_;
     InstanceInfo info_;
     std::optional<qwen3_5::VisionOverlayAssets> overlay_vision_;
+    std::optional<LoraBinding> lora_;
 };
 
 } // namespace infernix::models::qwen4_exp

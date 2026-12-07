@@ -58,6 +58,7 @@ struct LoraBinding {
     // every module runs at this rank, its padded rows of A and columns of B zero. On the fast routes each term group
     // runs at its own (fast_layout).
     std::uint32_t padded_rank = 0;
+    float scale_multiplier    = 1.0F;
 
     [[nodiscard]] const artifact::PeftLoraModule& module(std::size_t index) const {
         return adapter->modules().at(index);
@@ -81,6 +82,7 @@ struct LoraBinding {
 // Reads `path` against the text configuration. Refuses, naming the module and why: anything but the projections above
 // (the routed experts and the router are parameters, which a plain PEFT adapter cannot target; embeddings, the head,
 // vision and the drafter are not adapted), a shape that is not this model's, and a rank above ops::kLoraMaxRank.
-[[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text);
+[[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text,
+                                    float lora_scale = 1.0F);
 
 } // namespace infernix::models::inkling2

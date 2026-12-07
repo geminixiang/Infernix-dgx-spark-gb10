@@ -359,7 +359,8 @@ public:
     // The lossless route's workspace for a call of `columns` (TextConfig::lossless): a scored window, or with
     // key_capacity > 0 the cache form over up to `sequences` sequences with keys up to key_capacity.
     [[nodiscard]] static std::size_t lossless_workspace_bytes(const TextConfig& config, std::int32_t columns,
-                                                              std::int32_t key_capacity = 0, std::int32_t sequences = 1);
+                                                              std::int32_t key_capacity = 0, std::int32_t sequences = 1,
+                                                              std::uint32_t lora_rank = 0);
     // Extra workspace of the MTP drafter: K/V-only calls over up to `kv_columns` columns (chunks
     // run them inside run()) and full steps over `draft_columns` sequences.
     [[nodiscard]] static std::size_t mtp_workspace_bytes(const TextConfig& config, std::int32_t kv_columns,

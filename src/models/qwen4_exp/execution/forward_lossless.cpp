@@ -16,6 +16,7 @@
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/hyper_connection.h"
 #include "infernix/ops/lossless_linear.h"
+#include "infernix/ops/lossless_lora.h"
 #include "infernix/ops/lossless_ops.h"
 #include "infernix/ops/lossless_quantize.h"
 #include "infernix/ops/rows.h"
@@ -481,6 +482,12 @@ void Forward::lossless_head(const Tensor& residuals, Tensor& logits) {
     } else {
         ops::lossless_linear(x, bf16_rows(parameters_.output_head), 0, logits.ne[0], logits, 0, work_, s);
     }
+    if (parameters_.output_head_lora) {
+        const auto& lora = *parameters_.output_head_lora;
+        Tensor u         = work_.alloc(DType::FP32, {lora.rank, x.ne[1]});
+        ops::lossless_lora_shrink(x, lora.a3, lora.rank, u, work_, s);
+        ops::lossless_lora_add(logits, 0, lora.b_f32, lora.rows, lora.rank, u, 0, lora.scale, work_, s);
+    }
 }
 
 void Forward::check_lossless_call(const ForwardBatch& batch) const {
@@ -496,7 +503,7 @@ void Forward::check_lossless_call(const ForwardBatch& batch) const {
 }
 
 std::size_t Forward::lossless_workspace_bytes(const TextConfig& c, std::int32_t columns, std::int32_t key_capacity,
-                                              std::int32_t sequences) {
+                                              std::int32_t sequences, std::uint32_t lora_rank) {
     const std::size_t t = static_cast<std::size_t>(std::max(columns, 1));
     const std::size_t h = c.hidden_size, w = c.residual_width(), k = c.moe.top_k, bf = 2;
     const std::size_t S = c.hc.streams, rank = c.hc.rank;
@@ -558,7 +565,14 @@ std::size_t Forward::lossless_workspace_bytes(const TextConfig& c, std::int32_t 
                                                              ops::offloaded_moe::WideA16::kLossless) +
                             std::size_t(c.moe.shared_intermediate) * t * bf * 3 + h * t * bf;
     const std::size_t layer = S * t * bf + std::max({ple, mix + std::max({gdn, attn, cached}), mix + moe});
-    const std::size_t head  = mix + std::size_t(c.vocab_size) * 4; // per scored column, inside the score tiles
+    std::size_t head_lora = 0;
+    if (lora_rank > 0) {
+        const std::int32_t r = static_cast<std::int32_t>(lora_rank);
+        head_lora = std::size_t(lora_rank) * t * 4 +
+                    std::max(ops::lossless_lora_shrink_workspace_bytes(r, dim(h), dim(t)),
+                             ops::lossless_lora_add_workspace_bytes(dim(c.vocab_size), r, dim(t)));
+    }
+    const std::size_t head  = mix + std::size_t(c.vocab_size) * 4 + head_lora; // per scored column, inside the score tiles
     return w * t * bf + std::max(layer, head) + projection + (256ULL << 20);
 }
 

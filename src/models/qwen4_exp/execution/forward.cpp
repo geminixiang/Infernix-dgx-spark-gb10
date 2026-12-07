@@ -16,9 +16,12 @@
 #include "infernix/ops/ggml_rows.h"
 #include "infernix/ops/gdn_input_proj.h"
 #include "infernix/ops/hyper_connection.h"
+#include "infernix/ops/inkling2_lora.h"
 #include "infernix/ops/kv_cache_append.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/linear_swiglu.h"
+#include "infernix/ops/lora.h"
+#include "infernix/ops/lossless_lora.h"
 #include "infernix/ops/ple.h"
 #include "infernix/ops/projection_fp32.h"
 #include "infernix/ops/argmax.h"
@@ -99,6 +102,36 @@ void embed_tokens(const Tensor& ids, const Weight& table, Tensor& out, cudaStrea
     }
 }
 
+void apply_output_head_lora(const Parameters& parameters, const Tensor& x, Tensor& logits, bool fp32_out,
+                            WorkspaceArena& work, cudaStream_t s) {
+    if (!parameters.output_head_lora) { return; }
+    const auto& lora = *parameters.output_head_lora;
+    auto scope       = work.scope();
+    if (lora.lossless) {
+        Tensor u = work.alloc(DType::FP32, {lora.rank, x.ne[1]});
+        ops::lossless_lora_shrink(x, lora.a3, lora.rank, u, work, s);
+        ops::lossless_lora_add(logits, 0, lora.b_f32, lora.rows, lora.rank, u, 0, lora.scale, work, s);
+        return;
+    }
+    Tensor u = work.alloc(DType::BF16, {lora.rank, x.ne[1]});
+    ops::lora_shrink(x, ops::LoraShrinkWeight{lora.a, lora.rank, lora.k}, u, s);
+    ops::inkling2::LoraTermArgs args{};
+    args.columns    = x.ne[1];
+    args.rank       = lora.rank;
+    args.fp32_out   = fp32_out;
+    args.count      = 1;
+    args.targets[0] = ops::inkling2::LoraTarget{
+        .b        = lora.b,
+        .u        = static_cast<const std::uint16_t*>(u.data),
+        .y        = logits.data,
+        .rows     = lora.rows,
+        .y_stride = logits.ne[0],
+        .scale    = lora.scale,
+        .u_stride = lora.rank,
+    };
+    ops::inkling2::lora_term_add(args, s);
+}
+
 // FP32 logits of the text head (BF16, Q8 or a GGUF import's ggml rows) for the columns of x.
 void text_head_logits(const Parameters& parameters, const Tensor& x, Tensor& logits, WorkspaceArena& work, cudaStream_t s) {
     if (parameters.output_head_q8 && parameters.output_head_q8->is_ggml()) {
@@ -109,6 +142,7 @@ void text_head_logits(const Parameters& parameters, const Tensor& x, Tensor& log
         const Tensor* head[] = {&parameters.output_head};
         ops::projection_fp32(x, head, logits, s);
     }
+    apply_output_head_lora(parameters, x, logits, true, work, s);
 }
 
 // BF16 logits of the same text-head rows, formed by the projection itself instead of an FP32 pass
@@ -124,6 +158,7 @@ void text_head_bf16(const Parameters& parameters, const Tensor& x, Tensor& logit
     } else {
         ops::linear(x, bf16_rows(parameters.output_head), logits, ops::LinearPolicy::A16Only, work, s, routes);
     }
+    apply_output_head_lora(parameters, x, logits, false, work, s);
 }
 
 // Whether Linear runs a draft head's rows to BF16 output. The q4_g64_fp16 proposal head registers the

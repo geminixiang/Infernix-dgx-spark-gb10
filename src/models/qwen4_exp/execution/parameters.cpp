@@ -1,8 +1,10 @@
 #include "models/qwen4_exp/execution/parameters.h"
 
 #include "core/weight_view.h"
+#include "infernix/ops/lossless_lora.h"
 
 #include <array>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -17,6 +19,89 @@ auto with_context(const std::string& context, Function&& function) {
     } catch (const std::invalid_argument& error) {
         throw std::invalid_argument(context + ": " + error.what());
     }
+}
+
+std::uint16_t bf16_rn(float value) {
+    std::uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if ((bits & 0x7F800000U) == 0x7F800000U && (bits & 0x007FFFFFU) != 0) {
+        return static_cast<std::uint16_t>((bits >> 16) | 0x0040U);
+    }
+    bits += 0x7FFFU + ((bits >> 16) & 1U);
+    return static_cast<std::uint16_t>(bits >> 16);
+}
+
+Parameters::OutputHeadLoraParameters prepare_output_head_lora(const LoraBinding& binding, bool lossless) {
+    const auto& m         = binding.module(*binding.output_head);
+    const std::uint64_t r = binding.padded_rank;
+    Parameters::OutputHeadLoraParameters out;
+    out.rank     = static_cast<std::int32_t>(r);
+    out.rows     = static_cast<std::int32_t>(m.out);
+    out.k        = static_cast<std::int32_t>(m.in);
+    out.scale    = m.scale * binding.scale_multiplier;
+    out.lossless = lossless;
+
+    if (!lossless) {
+        const std::uint64_t a_bytes = lora_region_bytes(r * m.in * 2);
+        const std::uint64_t b_bytes = lora_region_bytes(lora_padded_rows(m.out) * r * 2);
+        out.factors                 = DeviceBuffer(a_bytes + b_bytes);
+        const auto* base            = static_cast<const std::uint8_t*>(out.factors.p);
+        {
+            const std::vector<float> a = binding.adapter->file().read_f32(m.a_tensor);
+            std::vector<std::uint16_t> stage(r * m.in, 0);
+            for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(m.rank) * m.in; ++i) {
+                stage[i] = bf16_rn(a[i]);
+            }
+            out.factors.copy_from_host(stage.data(), stage.size() * 2, 0);
+        }
+        {
+            const std::vector<float> b = binding.adapter->file().read_f32(m.b_tensor);
+            std::vector<std::uint16_t> stage(lora_padded_rows(m.out) * r, 0);
+            for (std::uint64_t row = 0; row < m.out; ++row) {
+                for (std::uint32_t j = 0; j < m.rank; ++j) {
+                    stage[row * r + j] = bf16_rn(b[row * m.rank + j]);
+                }
+            }
+            out.factors.copy_from_host(stage.data(), stage.size() * 2, a_bytes);
+        }
+        out.a = reinterpret_cast<const std::uint16_t*>(base);
+        out.b = reinterpret_cast<const std::uint16_t*>(base + a_bytes);
+    } else {
+        const auto refuse = [&](const char* factor) {
+            throw std::invalid_argument("--lora --lossless: " + m.module + "'s " + factor +
+                                        " holds a nonzero value below 2^-110, which the lossless route cannot split "
+                                        "exactly");
+        };
+        const std::uint64_t a_bytes = lora_region_bytes(r * m.in * 6);
+        const std::uint64_t b_bytes = lora_region_bytes(m.out * r * 4);
+        out.factors                 = DeviceBuffer(a_bytes + b_bytes);
+        const auto* base            = static_cast<const std::uint8_t*>(out.factors.p);
+        {
+            const std::vector<float> a = binding.adapter->file().read_f32(m.a_tensor);
+            std::vector<std::uint16_t> planes;
+            if (!ops::lossless_lora_split3(a.data(), m.rank, static_cast<std::int64_t>(m.in), planes)) {
+                refuse("lora_A");
+            }
+            std::vector<std::uint16_t> stage(r * 3 * m.in, 0);
+            std::memcpy(stage.data(), planes.data(), planes.size() * 2);
+            out.factors.copy_from_host(stage.data(), stage.size() * 2, 0);
+        }
+        {
+            const std::vector<float> b = binding.adapter->file().read_f32(m.b_tensor);
+            std::vector<std::uint16_t> check;
+            if (!ops::lossless_lora_split3(b.data(), static_cast<std::int64_t>(m.out), m.rank, check)) {
+                refuse("lora_B");
+            }
+            std::vector<float> stage(m.out * r, 0.0F);
+            for (std::uint64_t row = 0; row < m.out; ++row) {
+                std::memcpy(stage.data() + row * r, b.data() + row * m.rank, static_cast<std::size_t>(m.rank) * 4);
+            }
+            out.factors.copy_from_host(stage.data(), stage.size() * 4, a_bytes);
+        }
+        out.a3    = base;
+        out.b_f32 = reinterpret_cast<const float*>(base + a_bytes);
+    }
+    return out;
 }
 
 class Prepare {
@@ -319,6 +404,9 @@ Parameters::Parameters(const Model& source) : model(source) {
         output_head = prepare.tensor(w.output_head);
     }
     if (w.output_head_screen.valid()) { output_head_screen = prepare.linear({w.output_head_screen}).weight; }
+    if (source.lora() != nullptr && source.lora()->output_head) {
+        output_head_lora = prepare_output_head_lora(*source.lora(), c.lossless);
+    }
     final_mixer     = prepare.hc(w.final_mixer);
 
     const auto banks = source.expert_banks();

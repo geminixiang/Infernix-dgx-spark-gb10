@@ -2272,10 +2272,99 @@ int test_reference_and_value_type_hints() {
     return failures;
 }
 
+// A call token straight after a fence run that starts the line opens a call: CommonMark reads the
+// run as an opener whose info string is the token (or a closer when an equal-or-longer fence is
+// open). A token on the line after an opener, an indented run, a shorter/mismatched run inside an
+// open fence, and a run followed by anything else stay quoted examples.
+int test_fence_run_opener() {
+    const auto contract = output_contract_for("echo", Json{{"x", Json{{"type", "string"}}}});
+    int failures        = 0;
+    const std::string body =
+        "\n<function=echo>\n<parameter=x>\nhi\n</parameter>\n</function>\n</tool_call>";
+
+    using Outcome         = std::pair<std::size_t, std::string>;
+    const auto run_stream = [&](const std::string& text, bool tolerant, std::size_t width,
+                                bool tokens) {
+        fi::ToolCallOutputDecoder decoder(contract, 64, tolerant);
+        std::string content;
+        for (std::size_t at = 0; at < text.size(); at += width) {
+            if (tokens) {
+                content += feed(decoder, text, at, width);
+            } else {
+                content += decoder.feed({std::string_view(text).substr(at, width), {}});
+            }
+        }
+        auto terminal = decoder.finish();
+        return Outcome(terminal.tool_calls.size(), content + terminal.content);
+    };
+    const auto check_both = [&](const std::string& label, const std::string& text,
+                                std::size_t want_calls, const std::string& want_content,
+                                bool tolerant = false, bool tokens = true) {
+        const auto whole = tokens
+                               ? parse(text, 64, *contract, tolerant)
+                               : fi::parse_qwen_tool_call_output({text, {}}, 64, *contract, tolerant);
+        failures += check(whole.tool_calls.size() == want_calls && whole.content == want_content &&
+                              (want_calls == 0 ||
+                               (whole.is_tool_call_response && whole.tool_calls.front().name == "echo")),
+                          label + " (offline)");
+        const Outcome reference(whole.tool_calls.size(), whole.content);
+        for (const std::size_t width : {std::size_t{1}, std::size_t{3}, std::size_t{7}, text.size()}) {
+            if (run_stream(text, tolerant, width, tokens) != reference) {
+                failures += fail(label + " (streamed width " + std::to_string(width) +
+                                 " disagrees with offline)");
+            }
+        }
+    };
+
+    // Openers (and matching closers) straight before a `<tool_call>` token.
+    check_both("3-backtick opener", "Here is the file:\n```<tool_call>" + body, 1,
+               "Here is the file:\n```");
+    check_both("3-tilde opener", "Here is the file:\n~~~<tool_call>" + body, 1,
+               "Here is the file:\n~~~");
+    check_both("4-backtick opener", "Here is the file:\n````<tool_call>" + body, 1,
+               "Here is the file:\n````");
+    check_both("closing matching fence", "Here is the file:\n```python\nx = 1\n```<tool_call>" + body,
+               1, "Here is the file:\n```python\nx = 1\n```");
+    check_both("inline code closed on same line", "```code``` <tool_call>" + body, 1, "```code```");
+
+    // Quoted examples that must stay text.
+    const std::vector<std::pair<std::string, std::string>> quoted{
+        {"next line after opener", "Here is the file:\n```\n<tool_call>" + body},
+        {"indented backtick run", "Here is the file:\n   ```<tool_call>" + body},
+        {"backtick run with info string", "Here is the file:\n```python <tool_call>" + body},
+        {"backtick run with trailing space", "Here is the file:\n``` <tool_call>" + body},
+        {"indented tilde run", "Here is the file:\n   ~~~<tool_call>" + body},
+        {"tilde run with info string", "Here is the file:\n~~~xml <tool_call>" + body},
+        {"tilde run with trailing space", "Here is the file:\n~~~ <tool_call>" + body},
+        {"indented 4-backtick run", "Here is the file:\n   ````<tool_call>" + body},
+        {"4-backtick run with info string", "Here is the file:\n````xml <tool_call>" + body},
+        {"shorter run inside 4-backtick fence",
+         "Here is the file:\n````markdown\nx = 1\n```<tool_call>" + body},
+        {"mismatched tilde inside backtick fence",
+         "Here is the file:\n```python\nx = 1\n~~~<tool_call>" + body},
+        {"inner 3-backtick example inside 4-backtick fence",
+         "Here is the file:\n````markdown\n```python\n<tool_call>" + body},
+        {"6-backtick fence opener",
+         "Here is the file:\n``````\n<tool_call>" + body},
+    };
+    for (const auto& [label, text] : quoted) { check_both(label, text, 0, text); }
+
+    // Spelled (non-token) `<tool_call>` with tolerant=true: never opens after a fence run.
+    for (const auto& [label, text] :
+         std::vector<std::pair<std::string, std::string>>{
+             {"spelled after backtick run", "```<tool_call>" + body},
+             {"spelled after tilde run", "~~~<tool_call>" + body},
+         }) {
+        check_both(label, text, 0, text, /*tolerant=*/true, /*tokens=*/false);
+    }
+    return failures;
+}
+
 int main() {
     int failures = 0;
     failures += test_constrained_call_streaming();
     failures += test_opener_token_identity();
+    failures += test_fence_run_opener();
     failures += test_free_tool_continuation();
     failures += test_untyped_parameters();
     failures += test_invalid_utf8_parameter_value();

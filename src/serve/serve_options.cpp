@@ -36,6 +36,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--api-key"},
     ServeOptionArity{"--model-id"},
     ServeOptionArity{"--lora"},
+    ServeOptionArity{"--lora-scale"},
     ServeOptionArity{"--ablate"},
     ServeOptionArity{"--ngram-volume"},
     ServeOptionArity{"--ngram-residency"},
@@ -732,6 +733,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             }
         } else if (arg == "--lora") {
             options.lora_path = require_value("--lora");
+        } else if (arg == "--lora-scale") {
+            options.lora_scale = parse_float_in(require_value("--lora-scale"), "lora-scale",
+                                                -std::numeric_limits<float>::max(), std::numeric_limits<float>::max());
         } else if (arg == "--ablate") {
             options.ablate_sidecar_path = require_value("--ablate");
         } else if (arg == "--ngram-volume") {
@@ -1254,6 +1258,7 @@ infernix::EngineOptions to_engine_options(const ServeOptions& options) {
     infernix::EngineOptions engine_options;
     engine_options.artifact_path                = options.artifact_path;
     engine_options.lora_path                    = options.lora_path;
+    engine_options.lora_scale                   = options.lora_scale;
     engine_options.ablate_sidecar_path          = options.ablate_sidecar_path;
     engine_options.chat_template_path           = options.chat_template_path;
     engine_options.ngram_volume_path            = options.ngram_volume_path;

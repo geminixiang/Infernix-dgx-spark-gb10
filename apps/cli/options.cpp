@@ -88,6 +88,7 @@ constexpr std::array kCliOptions{
     CliOption{"--ngram-residency"},
     CliOption{"--ngram-cache-mib"},
     CliOption{"--lora"},
+    CliOption{"--lora-scale"},
     CliOption{"--ablate"},
     CliOption{"--expert-state"},
     CliOption{"--expert-stripe"},
@@ -442,6 +443,9 @@ Options parse_options(int argc, char** argv) {
             options.ngram_cache_bytes = parse_u64(value(arg), "ngram-cache-mib") << 20;
         } else if (arg == "--lora") {
             options.lora_path = value(arg);
+        } else if (arg == "--lora-scale") {
+            options.lora_scale = parse_float(value(arg), "lora-scale", -std::numeric_limits<float>::max(),
+                                             std::numeric_limits<float>::max());
         } else if (arg == "--ablate") {
             options.ablate_sidecar_path = value(arg);
         } else if (arg == "--expert-state") {

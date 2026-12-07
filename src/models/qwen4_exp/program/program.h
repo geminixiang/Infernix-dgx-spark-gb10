@@ -413,6 +413,7 @@ struct ProgramOptions {
     // MTP drafts per round when the drafter is loaded (design section 11, at most 7). A longer
     // n-gram proposal, when enabled, replaces a round's MTP drafts.
     std::uint32_t mtp_draft_tokens = 0;
+    std::uint32_t lora_rank = 0;
     // DFlash2 (--spec dflash2 --draft-model, docs/maintainer/dflash.md): the drafter proposes this
     // many tokens per round (1..7) in one block of dflash2_draft_tokens + 1 columns; a round verifies
     // them all, or with auto_draft_length the prefix its draft-length policy chooses. A longer n-gram

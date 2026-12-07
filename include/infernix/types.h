@@ -703,6 +703,7 @@ struct EngineOptions {
     std::filesystem::path artifact_path;
     std::filesystem::path chat_template_path;
     std::filesystem::path lora_path;
+    float lora_scale = 1.0F;
     std::filesystem::path ablate_sidecar_path;
     // Qwen3.8-Flash-Next's per-layer n-gram embedding volume. Empty uses `<artifact>.ngram`.
     std::filesystem::path ngram_volume_path;

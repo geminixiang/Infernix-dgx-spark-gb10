@@ -1114,7 +1114,8 @@ public:
         // The lossless route's calls: a scored window, or (generation) the cache form over the lanes.
         if (c.lossless) {
             bytes = std::max(bytes, execution::Forward::lossless_workspace_bytes(
-                                        c, std::max(columns, lanes * W), o.causal_scoring ? 0 : dim(o.max_context), lanes) +
+                                        c, std::max(columns, lanes * W), o.causal_scoring ? 0 : dim(o.max_context), lanes,
+                                        o.lora_rank) +
                                         ops::sampling_workspace_capacity_bytes(d.token_domain, 1, lanes));
         }
         // The DFlash2 drafter runs between Forward calls, in the same arena.

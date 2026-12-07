@@ -416,6 +416,7 @@ struct LoadPlan::Impl {
     FrontendResources resources;
     InstanceInfo info;
     std::optional<qwen3_5::VisionOverlayLayout> vision_overlay; // vision offload
+    std::optional<LoraBinding> lora;                            // LoadOptions::lora
     std::uint64_t embedding_bytes = 0; // the token embedding's stored bytes (pinned)
     std::uint64_t mtp_expert_pinned = 0; // the drafter's routed banks' stored bytes, pinned behind the drafter pool
     // The DFlash2 companion (--draft-model): its Reader, its plan, and the first of its weights in
@@ -449,6 +450,8 @@ std::uint64_t LoadPlan::pinned_other_bytes() const {
 }
 
 bool LoadPlan::has_output_head_screen() const { return impl_->weights.output_head_screen.valid(); }
+
+const LoraBinding* LoadPlan::lora() const { return impl_->lora ? &*impl_->lora : nullptr; }
 
 std::uint64_t LoadPlan::device_bytes() const {
     return impl_->materialization.device_capacity_bytes +
@@ -491,6 +494,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
+    if (!options.lora.empty()) { out->lora = bind_lora(options.lora, out->config.text, options.lora_scale); }
     if (options.dflash2() && options.purpose == EnginePurpose::Generation) {
         out->draft_reader   = std::make_unique<artifact::Reader>(options.draft_model);
         out->config.dflash2 = parse_dflash2_config(out->draft_reader->directory(), out->config.text);
@@ -594,31 +598,37 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             "screen/proposal_head", {out->config.proposal_rows, out->config.text.hidden_size}, {}, QType::Q2_G64_FP16);
     }
     if ((options.lm_head_screen || options.screened_lm_head) && options.purpose == EnginePurpose::Generation) {
-        // The exact rescore covers a BF16 head (recipe A, FP8, FP4-Local) and a row-split q8_g32_fp16 one
-        // (Dense8, recipe C); with another head the screen stays unbound (the candidate is refused).
-        bool rescored = binder.contains("screen/output_head");
-        std::string head_format;
-        for (const auto& part : bindings.weights.at(out->weights.output_head.index).reference.binding.parts) {
-            const auto& tensor     = reader.directory().tensor(part.object);
-            const QType format     = artifact::parse_format(tensor.format);
-            const QuantLayout kind = artifact::parse_layout(tensor.layout);
-            if (format != QType::BF16 && !(format == QType::Q8_G32_FP16 && kind == QuantLayout::RowSplit)) {
-                rescored    = false;
-                head_format = tensor.format;
+        if (out->lora && out->lora->output_head) {
+            if (options.screened_lm_head) {
+                throw ArtifactError("--fast-path screened-lm-head cannot combine with a --lora adapter on lm_head");
             }
-        }
-        if (options.screened_lm_head && !binder.contains("screen/output_head")) {
-            throw ArtifactError("--fast-path screened-lm-head needs the LM head's 2-bit screen (screen/output_head): "
-                                "convert the artifact with --screen-heads");
-        }
-        if (options.screened_lm_head && !head_format.empty()) {
-            throw ArtifactError("--fast-path screened-lm-head rescores a BF16 or row-split q8_g32_fp16 LM head; "
-                                "this artifact's head is " + head_format);
-        }
-        if (rescored) {
-            out->weights.output_head_screen = bindings.parameter(
-                "screen/output_head", {out->config.text.vocab_size, out->config.text.hidden_size}, {},
-                QType::Q2_G64_FP16);
+        } else {
+            // The exact rescore covers a BF16 head (recipe A, FP8, FP4-Local) and a row-split q8_g32_fp16 one
+            // (Dense8, recipe C); with another head the screen stays unbound (the candidate is refused).
+            bool rescored = binder.contains("screen/output_head");
+            std::string head_format;
+            for (const auto& part : bindings.weights.at(out->weights.output_head.index).reference.binding.parts) {
+                const auto& tensor     = reader.directory().tensor(part.object);
+                const QType format     = artifact::parse_format(tensor.format);
+                const QuantLayout kind = artifact::parse_layout(tensor.layout);
+                if (format != QType::BF16 && !(format == QType::Q8_G32_FP16 && kind == QuantLayout::RowSplit)) {
+                    rescored    = false;
+                    head_format = tensor.format;
+                }
+            }
+            if (options.screened_lm_head && !binder.contains("screen/output_head")) {
+                throw ArtifactError("--fast-path screened-lm-head needs the LM head's 2-bit screen (screen/output_head): "
+                                    "convert the artifact with --screen-heads");
+            }
+            if (options.screened_lm_head && !head_format.empty()) {
+                throw ArtifactError("--fast-path screened-lm-head rescores a BF16 or row-split q8_g32_fp16 LM head; "
+                                    "this artifact's head is " + head_format);
+            }
+            if (rescored) {
+                out->weights.output_head_screen = bindings.parameter(
+                    "screen/output_head", {out->config.text.vocab_size, out->config.text.hidden_size}, {},
+                    QType::Q2_G64_FP16);
+            }
         }
     }
     // Every layer's bank runs the arithmetic parse_config chose (bind_moe checked each against it);
@@ -717,11 +727,13 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
 Model::Model(Config config, LoadOptions options, TextWeights weights, std::vector<BoundWeight> bound,
              std::vector<ExpertBank> banks, FrontendResources resources, InstanceInfo info,
              std::optional<qwen3_5::VisionOverlayAssets> overlay_vision, artifact::MaterializedArtifact backing,
-             std::optional<ExpertStore> expert_store, std::optional<artifact::MaterializedArtifact> draft_backing)
+             std::optional<ExpertStore> expert_store, std::optional<artifact::MaterializedArtifact> draft_backing,
+             std::optional<LoraBinding> lora)
     : backing_(std::move(backing)), draft_backing_(std::move(draft_backing)), expert_store_(std::move(expert_store)),
       config_(std::move(config)), options_(options),
       weights_(std::move(weights)), bound_(std::move(bound)), banks_(std::move(banks)),
-      resources_(std::move(resources)), info_(std::move(info)), overlay_vision_(std::move(overlay_vision)) {}
+      resources_(std::move(resources)), info_(std::move(info)), overlay_vision_(std::move(overlay_vision)),
+      lora_(std::move(lora)) {}
 
 Model::~Model() = default;
 
@@ -859,7 +871,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                             std::move(data->weights), std::move(bound),
                                             std::move(banks), std::move(data->resources),
                                             std::move(data->info), std::move(overlay), std::move(backing),
-                                            std::move(store), std::move(draft_backing)));
+                                            std::move(store), std::move(draft_backing), std::move(data->lora)));
 }
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& path, LoadOptions options,

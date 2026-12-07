@@ -4,6 +4,7 @@
 #include "infernix/ops/lora.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <initializer_list>
 #include <regex>
@@ -32,9 +33,13 @@ constexpr const char* kAdapted =
 
 } // namespace
 
-LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text) {
+LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text, float lora_scale) {
     auto adapter = std::make_shared<const artifact::PeftLoraAdapter>(path);
+    if (!std::isfinite(lora_scale)) {
+        refuse(*adapter, "its scale multiplier is not finite");
+    }
     LoraBinding binding;
+    binding.scale_multiplier = lora_scale;
     binding.layers.resize(text.num_hidden_layers);
     // PEFT's module paths: Inkling2LoopForConditionalGeneration's "model.language_model.layers.N", or
     // Inkling2LoopForCausalLM's "model.layers.N".
@@ -129,6 +134,9 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
         } else {
             refuse(*adapter, "it adapts module '" + m.module + "'. " + kAdapted);
         }
+        if (!std::isfinite(m.scale * lora_scale)) {
+            refuse(*adapter, "module '" + m.module + "' overflows with scale multiplier " + std::to_string(lora_scale));
+        }
         if (m.rank > max_rank) {
             max_rank        = m.rank;
             max_rank_module = m.module;
@@ -160,18 +168,24 @@ std::string LoraBinding::describe() const {
     float min_scale = 0, max_scale = 0;
     bool first = true;
     for (const auto& m : adapter->modules()) {
-        min_rank  = std::min(min_rank, m.rank);
-        max_rank  = std::max(max_rank, m.rank);
-        min_scale = first ? m.scale : std::min(min_scale, m.scale);
-        max_scale = first ? m.scale : std::max(max_scale, m.scale);
-        first     = false;
+        const float effective = m.scale * scale_multiplier;
+        min_rank              = std::min(min_rank, m.rank);
+        max_rank              = std::max(max_rank, m.rank);
+        min_scale             = first ? effective : std::min(min_scale, effective);
+        max_scale             = first ? effective : std::max(max_scale, effective);
+        first                 = false;
+    }
+    char scale_note[64] = "";
+    if (scale_multiplier != 1.0F) {
+        std::snprintf(scale_note, sizeof(scale_note), " (x%g)", static_cast<double>(scale_multiplier));
     }
     char line[512];
     std::snprintf(line, sizeof(line),
-                  "%zu attention and %zu message gate projections in %zu layers, rank %u%s, scale %g%s, %s factors, base %s",
+                  "%zu attention and %zu message gate projections in %zu layers, rank %u%s, scale %g%s%s, %s factors, base %s",
                   attention, gates, layers_adapted, max_rank,
                   min_rank != max_rank ? (" (from " + std::to_string(min_rank) + ")").c_str() : "",
-                  static_cast<double>(max_scale), min_scale != max_scale ? " (varies)" : "", adapter->dtype().c_str(),
+                  static_cast<double>(max_scale), min_scale != max_scale ? " (varies)" : "", scale_note,
+                  adapter->dtype().c_str(),
                   adapter->base_model().empty() ? "unnamed" : adapter->base_model().c_str());
     return line;
 }

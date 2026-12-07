@@ -38,6 +38,12 @@ public:
     void feed(std::string_view text);
     // Whether the next byte lies inside a code fence or inline code.
     [[nodiscard]] bool in_code() const noexcept;
+    // Whether a `<tool_call>` token here is a quoted example. A token straight after a fence run
+    // that starts the line opens a call: CommonMark would read the run as an opener with the token
+    // as its info string, or, inside a fence, as no closer.
+    [[nodiscard]] bool quotes_token() const noexcept;
+    // Whether the marker at the current point directly follows a fence run that starts the line.
+    [[nodiscard]] bool after_fence_run() const noexcept;
 
 private:
     void end_line();
@@ -45,6 +51,7 @@ private:
     std::string line_;            // the current, unfinished line
     char fence_          = '\0'; // the open fence's character, '\0' when none is open
     std::uint32_t ticks_ = 0;     // backticks of the current paragraph's finished lines
+    std::uint32_t fence_run_ = 0; // the open fence's run length
 };
 
 // Parse Qwen's XML-like tool-call format. In tolerant mode, a complete function call is
