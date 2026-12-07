@@ -80,3 +80,17 @@ scores; this engine's stock T1 already scores near the author's T3. Not a wiring
 floor, schedule audited against the scorecard backend); A16 experts do not rescue it, so W4A4 alone is not the cause.
 The loader now refuses a depth other than the sidecar's folded `num_passes` (except the T=1 bypass) and any tensor it
 does not consume. `tools/run_qwen4_35b.sh` appends `$EXTRA_ARGS`.
+
+### Author's own engine (2026-12-07)
+
+Same suites/sampler on the author's stack: vLLM (`vllm/vllm-openai:qwen4`) + `Qwen/Qwen4-35B-A3B-FP8` + the author's
+`vllm_looped_qwen4_exp` plugin (looped-qwen-next e3c3dff; the older `vllm_looped_qwen38` plugin cannot load
+`ckpt_best`: it expects flat, non-zero-centred norm weights), FP8 KV, no prefix cache, no MTP, `ckpt_best`, omega 0:
+
+| arm | LCB | AIME24 | AIME25 | total |
+|---|---|---|---|---|
+| vLLM FP8 T1 | 34/60 | 27/30 | 28/30 | 89/120 |
+| vLLM FP8 T3 | 37/60 | 27/30 | 29/30 | 93/120 |
+
+Paired T1 -> T3: 9 gains / 5 losses (sign p = 0.42). The author's T3 (95) reproduces; the author's T1 (81) does not:
+stock T1 scores 88-91 on both engines, so most of the published +14 is baseline sampling variance.
